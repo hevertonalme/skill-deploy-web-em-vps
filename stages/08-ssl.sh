@@ -1,122 +1,118 @@
 #!/bin/bash
-# Etapa 08 — SSL com Certbot: verifica cert existente, emite se necessário
+# Etapa 08 — SSL com Certbot: emite/expande/renova o certificado e ativa o HTTPS no nginx
 
 stage_ssl() {
     log_section "ETAPA 08 — SSL / CERTBOT"
     state_save_stage "08-ssl"
 
-    _check_certbot_installed
-    _check_existing_cert
-    _ensure_renewal_cron
-}
+    local cert="/etc/letsencrypt/live/${DOMAIN}/cert.pem"
 
-_check_certbot_installed() {
-    if ! ssh "${VPS_USER}@${VPS_HOST}" "command -v certbot" &>/dev/null; then
-        log_error "Certbot não encontrado na VPS."
-        log_info "Instale com: sudo apt install certbot python3-certbot-nginx"
-        log_fatal "Certbot necessário para emissão de certificado SSL."
-    fi
-    log_ok "Certbot: disponível"
-}
-
-_check_existing_cert() {
-    local cert_path="/etc/letsencrypt/live/${DOMAIN}"
-
-    # verifica se cert existe
-    local cert_exists
-    cert_exists=$(ssh "${VPS_USER}@${VPS_HOST}" \
-        "sudo test -d '${cert_path}' && echo yes || echo no")
-
-    if [[ "$cert_exists" == "yes" ]]; then
+    if vps "sudo -n test -f '${cert}'"; then
         log_info "Certificado existente encontrado para '${DOMAIN}'."
-        _validate_existing_cert
+        _ssl_check_existing "$cert" || return 0
     else
         log_info "Nenhum certificado para '${DOMAIN}'. Emitindo..."
-        _issue_cert
+        _ssl_issue || return 0
     fi
+
+    # com o certificado garantido, ativa a config completa (HTTPS + redirect),
+    # a não ser que a etapa 07 já tenha aplicado essa config e nada mudou no certificado
+    if [[ "${NGINX_APPLIED_TEMPLATE:-}" != "$NGINX_TEMPLATE_SSL" || "${CERT_CHANGED:-false}" == "true" ]]; then
+        nginx_apply_template "$NGINX_TEMPLATE_SSL"
+    else
+        log_ok "Config HTTPS já aplicada na etapa 07."
+    fi
+    _ensure_renewal
+    state_set "SSL_OK" "true"
 }
 
-_validate_existing_cert() {
-    local cert_path="/etc/letsencrypt/live/${DOMAIN}"
+# confere se o certificado cobre todos os nomes e se não está perto de vencer
+_ssl_check_existing() {
+    local cert="$1"
+    local sans missing=()
+    sans=$(vps "sudo -n openssl x509 -noout -text -in '${cert}'" 2>/dev/null \
+        | grep -oE 'DNS:[^,[:space:]]+' | cut -d: -f2 || true)
 
-    # verifica para qual domínio o cert foi emitido
-    local cert_domain
-    cert_domain=$(ssh "${VPS_USER}@${VPS_HOST}" \
-        "sudo openssl x509 -noout -subject -in '${cert_path}/cert.pem' 2>/dev/null | grep -oP 'CN=\K[^,]+'")
+    local name
+    for name in $(server_names); do
+        grep -qx "$name" <<<"$sans" || missing+=("$name")
+    done
 
-    if [[ "$cert_domain" != "$DOMAIN" ]]; then
-        log_error "Certificado em '${cert_path}' foi emitido para '${cert_domain}', não para '${DOMAIN}'!"
-        log_fatal "Conflito de certificado SSL. Não é possível sobrepor cert de outro domínio."
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        log_warn "O certificado não cobre: ${missing[*]} (cobre: $(echo "$sans" | tr '\n' ' '))"
+        log_info "Expandindo o certificado para incluir todos os nomes..."
+        _ssl_issue --expand || return 1
+        return 0
     fi
 
-    # verifica validade
-    local expiry
-    expiry=$(ssh "${VPS_USER}@${VPS_HOST}" \
-        "sudo openssl x509 -noout -enddate -in '${cert_path}/cert.pem' 2>/dev/null | cut -d= -f2")
-
-    local expiry_epoch
-    expiry_epoch=$(ssh "${VPS_USER}@${VPS_HOST}" \
-        "sudo openssl x509 -noout -enddate -in '${cert_path}/cert.pem' 2>/dev/null | cut -d= -f2 | date -d - +%s 2>/dev/null || echo 0")
-
-    local now_epoch
-    now_epoch=$(date +%s)
-    local days_left=$(( (expiry_epoch - now_epoch) / 86400 ))
-
-    if [[ $days_left -lt 30 ]]; then
-        log_warn "Certificado expira em ${days_left} dia(s) (${expiry}). Renovando..."
-        ssh "${VPS_USER}@${VPS_HOST}" \
-            "sudo certbot renew --cert-name '${DOMAIN}' --nginx --non-interactive 2>&1" \
+    # -checkend: falha se vence nos próximos 30 dias
+    if vps "sudo -n openssl x509 -noout -checkend 2592000 -in '${cert}'" >/dev/null 2>&1; then
+        local expiry
+        expiry=$(vps "sudo -n openssl x509 -noout -enddate -in '${cert}'" | cut -d= -f2)
+        log_ok "Certificado válido (expira: ${expiry}) e cobre: $(server_names)"
+    else
+        log_warn "Certificado vence em menos de 30 dias. Renovando..."
+        vps "sudo -n certbot renew --cert-name '${DOMAIN}' --non-interactive --quiet \
+             --deploy-hook 'systemctl reload nginx'" \
             || log_fatal "Falha na renovação do certificado."
         log_ok "Certificado renovado."
-    else
-        log_ok "Certificado válido por mais ${days_left} dia(s) (expira: ${expiry})"
     fi
 }
 
-_issue_cert() {
-    # verifica dns antes de chamar certbot (rate limit)
-    local resolved_ip
-    resolved_ip=$(ssh "${VPS_USER}@${VPS_HOST}" \
-        "dig +short '${DOMAIN}' 2>/dev/null | head -1 || nslookup '${DOMAIN}' 2>/dev/null | awk '/^Address: / { print \$2 }' | tail -1")
+# emite o certificado (sem mexer na config do nginx: --certonly). Retorna 1 se foi pulado.
+_ssl_issue() {
+    local extra=("$@")
 
-    if [[ "$resolved_ip" != "$VPS_HOST" ]]; then
-        log_warn "DNS de '${DOMAIN}' resolve para '${resolved_ip}', VPS é '${VPS_HOST}'."
-        log_warn "Se o DNS não propagar, o certbot falhará e pode consumir tentativas (rate limit)."
-        read -rp "Continuar mesmo assim? [s/N]: " confirm
-        [[ "$confirm" =~ ^[sS]$ ]] || log_fatal "SSL cancelado pelo usuário. Configure o DNS e rode novamente."
-    fi
-
-    log_info "Emitindo certificado para '${DOMAIN}'..."
-    ssh "${VPS_USER}@${VPS_HOST}" \
-        "sudo certbot --nginx -d '${DOMAIN}' --non-interactive --agree-tos -m '${SSL_EMAIL}' 2>&1" \
-        || log_fatal "Certbot falhou ao emitir certificado para '${DOMAIN}'."
-
-    log_ok "Certificado SSL emitido para '${DOMAIN}'."
-}
-
-_ensure_renewal_cron() {
-    # verifica se o cron/timer do certbot está ativo
-    local timer_status
-    timer_status=$(ssh "${VPS_USER}@${VPS_HOST}" \
-        "sudo systemctl is-active certbot.timer 2>/dev/null || echo inactive")
-
-    if [[ "$timer_status" == "active" ]]; then
-        log_ok "Renovação automática (certbot.timer): ativa"
-    else
-        log_warn "certbot.timer não está ativo. Verificando cron..."
-
-        local cron_entry
-        cron_entry=$(ssh "${VPS_USER}@${VPS_HOST}" \
-            "sudo crontab -l 2>/dev/null | grep -c certbot || echo 0")
-
-        if [[ "$cron_entry" -gt 0 ]]; then
-            log_ok "Renovação automática via cron: configurada"
-        else
-            log_warn "Renovação automática não configurada. Adicionando ao cron..."
-            ssh "${VPS_USER}@${VPS_HOST}" \
-                "(sudo crontab -l 2>/dev/null; echo '0 3 * * * certbot renew --quiet --nginx') | sudo crontab -" \
-                || log_warn "Não foi possível adicionar ao cron. Configure manualmente."
-            log_ok "Cron de renovação adicionado (diário às 03:00)."
+    # DNS errado = desafio falha e gasta tentativa no limite do Let's Encrypt
+    local name ip bad=()
+    for name in $(server_names); do
+        ip=$(resolve_ipv4 "$name")
+        [[ "$ip" == "${VPS_IP:-$VPS_HOST}" ]] || bad+=("${name}→${ip:-sem DNS}")
+    done
+    if [[ ${#bad[@]} -gt 0 ]]; then
+        log_warn "DNS não aponta para a VPS (${VPS_IP:-$VPS_HOST}): ${bad[*]}"
+        log_warn "O certbot vai falhar e consumir tentativas do limite do Let's Encrypt."
+        if [[ "$ASSUME_YES" == "true" ]]; then
+            log_warn "Modo --yes: SSL PULADO. O site fica só em HTTP até o DNS propagar; rode o deploy de novo depois."
+            state_set "SSL_SKIPPED" "true"
+            return 1
         fi
+        confirm "Tentar emitir mesmo assim?" || {
+            log_warn "SSL pulado. O site fica só em HTTP. Configure o DNS e rode o deploy de novo."
+            state_set "SSL_SKIPPED" "true"
+            return 1
+        }
+    fi
+
+    local domains=()
+    for name in $(server_names); do domains+=(-d "$name"); done
+
+    log_info "Emitindo certificado para: $(server_names)"
+    if ! vps "sudo -n certbot certonly --nginx --non-interactive --agree-tos \
+            -m '${SSL_EMAIL}' --cert-name '${DOMAIN}' ${domains[*]} ${extra[*]} \
+            --deploy-hook 'systemctl reload nginx' 2>&1"; then
+        log_error "Certbot falhou ao emitir o certificado."
+        log_info "Causas comuns: DNS não propagado, porta 80 bloqueada no firewall, proxy (Cloudflare) ativo."
+        log_fatal "Sem certificado. O site continua no ar em HTTP."
+    fi
+    CERT_CHANGED=true
+    log_ok "Certificado SSL emitido para: $(server_names)"
+}
+
+_ensure_renewal() {
+    if vps "systemctl is-active --quiet certbot.timer || systemctl is-active --quiet snap.certbot.renew.timer"; then
+        log_ok "Renovação automática (timer do certbot): ativa"
+        return
+    fi
+    if vps "test -f /etc/cron.d/certbot || test -f /etc/cron.d/certbot-deploy"; then
+        log_ok "Renovação automática via cron: configurada"
+        return
+    fi
+    log_warn "Renovação automática não configurada. Criando /etc/cron.d/certbot-deploy..."
+    if vps "echo '0 3 * * * root certbot renew --quiet --deploy-hook \"systemctl reload nginx\"' \
+            | sudo -n tee /etc/cron.d/certbot-deploy >/dev/null"; then
+        log_ok "Cron de renovação adicionado (diário às 03:00)."
+    else
+        log_warn "Não foi possível criar o cron. Configure a renovação manualmente."
     fi
 }
