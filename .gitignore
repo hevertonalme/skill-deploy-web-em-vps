@@ -1,0 +1,6 @@
+logs/
+.locks/
+.state/
+*.conf
+!templates/*.conf
+!deploy.conf.example

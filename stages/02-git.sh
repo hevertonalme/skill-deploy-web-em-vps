@@ -1,5 +1,6 @@
 #!/bin/bash
-# Etapa 02 — Git: pull local + pull na VPS
+# Etapa 02 — Git: confere o repositório local e atualiza o código na VPS
+# O build acontece na VPS, a partir do que está no remote (origin/<branch>).
 
 stage_git() {
     log_section "ETAPA 02 — GIT"
@@ -11,81 +12,102 @@ stage_git() {
 
 _git_local() {
     log_step "Git local: ${LOCAL_PROJECT_PATH}"
-    cd "$LOCAL_PROJECT_PATH" || log_fatal "Não foi possível acessar: ${LOCAL_PROJECT_PATH}"
+    local g=(git -C "$LOCAL_PROJECT_PATH")
 
-    # verifica se é repositório git
-    if ! git rev-parse --is-inside-work-tree &>/dev/null; then
+    if ! "${g[@]}" rev-parse --is-inside-work-tree &>/dev/null; then
         log_fatal "O diretório '${LOCAL_PROJECT_PATH}' não é um repositório git."
     fi
 
-    # verifica mudanças não commitadas
-    if ! git diff --quiet || ! git diff --cached --quiet; then
-        log_warn "Existem mudanças não commitadas no repositório local:"
-        git status --short
-        echo ""
-        read -rp "Continuar mesmo assim? O pull pode falhar. [s/N]: " confirm
-        [[ "$confirm" =~ ^[sS]$ ]] || log_fatal "Deploy cancelado. Faça commit ou stash antes de continuar."
+    REMOTE_URL=$("${g[@]}" remote get-url origin 2>/dev/null || true)
+    [[ -n "$REMOTE_URL" ]] || log_fatal "O repositório local não tem o remote 'origin'."
+
+    log_info "Buscando atualizações do origin..."
+    "${g[@]}" fetch --quiet origin "$BRANCH" \
+        || log_fatal "Não foi possível buscar a branch '${BRANCH}' no origin. Ela existe e foi enviada (git push)?"
+
+    DEPLOY_SHA=$("${g[@]}" rev-parse "origin/${BRANCH}")
+    export DEPLOY_SHA REMOTE_URL
+
+    # avisos: o que está só na máquina local NÃO vai para a VPS
+    if [[ -n "$("${g[@]}" status --porcelain 2>/dev/null)" ]]; then
+        log_warn "Há mudanças não commitadas localmente — elas NÃO entram no deploy:"
+        "${g[@]}" status --short | head -20
     fi
 
-    # garante que está na branch correta
-    local current_branch
-    current_branch=$(git rev-parse --abbrev-ref HEAD)
-    if [[ "$current_branch" != "$BRANCH" ]]; then
-        log_warn "Branch atual: '${current_branch}'. Branch alvo: '${BRANCH}'."
-        read -rp "Fazer checkout para '${BRANCH}'? [s/N]: " confirm
-        if [[ "$confirm" =~ ^[sS]$ ]]; then
-            git checkout "$BRANCH" || log_fatal "Falha ao fazer checkout para '${BRANCH}'"
-        else
-            log_fatal "Deploy cancelado. Mude para a branch correta manualmente."
+    if "${g[@]}" rev-parse --verify --quiet "refs/heads/${BRANCH}" >/dev/null; then
+        local ahead
+        ahead=$("${g[@]}" rev-list --count "origin/${BRANCH}..${BRANCH}" 2>/dev/null || echo 0)
+        if [[ "$ahead" -gt 0 ]]; then
+            log_warn "A branch local '${BRANCH}' tem ${ahead} commit(s) que não foram enviados (git push)."
+            confirm "Fazer deploy só do que já está no origin?" \
+                || log_fatal "Deploy cancelado. Rode 'git push origin ${BRANCH}' e tente de novo."
         fi
     fi
 
-    log_info "Executando git pull origin ${BRANCH}..."
-    if ! git pull origin "$BRANCH"; then
-        log_fatal "git pull local falhou. Verifique conflitos ou conexão com o remote."
-    fi
-
-    log_ok "Git local: atualizado (branch: ${BRANCH})"
+    log_ok "Commit que será publicado: ${DEPLOY_SHA:0:7} — $("${g[@]}" log -1 --format='%s' "$DEPLOY_SHA")"
 }
 
 _git_vps() {
     log_step "Git na VPS: ${VPS_PROJECT_PATH}"
 
-    # verifica se o diretório existe na VPS
-    if ! ssh "${VPS_USER}@${VPS_HOST}" "test -d '${VPS_PROJECT_PATH}'"; then
-        log_info "Diretório não existe na VPS. Criando estrutura e clonando..."
-
-        # pega a URL do remote
-        local remote_url
-        remote_url=$(git -C "$LOCAL_PROJECT_PATH" remote get-url origin 2>/dev/null)
-        if [[ -z "$remote_url" ]]; then
-            log_fatal "Não foi possível obter a URL do remote git. Configure o remote 'origin'."
+    if ! vps "test -d '${VPS_PROJECT_PATH}/.git'"; then
+        if [[ "$DRY_RUN" == "true" ]]; then
+            log_info "[dry-run] O repositório seria clonado em ${VPS_PROJECT_PATH}."
+            return 0
         fi
-
-        ssh "${VPS_USER}@${VPS_HOST}" "mkdir -p '$(dirname "${VPS_PROJECT_PATH}")' && git clone '${remote_url}' '${VPS_PROJECT_PATH}'" \
-            || log_fatal "Falha ao clonar repositório na VPS."
+        log_info "Repositório não existe na VPS. Clonando..."
+        if ! vps "mkdir -p '$(dirname "${VPS_PROJECT_PATH}")' && git clone --quiet '${REMOTE_URL}' '${VPS_PROJECT_PATH}'"; then
+            log_error "Falha ao clonar '${REMOTE_URL}' na VPS."
+            log_info "Repositório privado? A VPS precisa de acesso próprio: crie uma deploy key"
+            log_info "(ssh-keygen na VPS + adicionar em Settings → Deploy keys no GitHub) e use a URL SSH."
+            log_fatal "Clone na VPS falhou."
+        fi
     fi
 
-    # verifica mudanças não commitadas na VPS
+    # mudanças locais na VPS (alguém editou direto no servidor?)
     local vps_status
-    vps_status=$(ssh "${VPS_USER}@${VPS_HOST}" "git -C '${VPS_PROJECT_PATH}' status --porcelain 2>/dev/null")
+    vps_status=$(vps "git -C '${VPS_PROJECT_PATH}' status --porcelain --untracked-files=no 2>/dev/null" || true)
     if [[ -n "$vps_status" ]]; then
         log_warn "Mudanças não commitadas na VPS:"
         echo "$vps_status"
-        read -rp "Fazer stash na VPS e continuar? [s/N]: " confirm
-        if [[ "$confirm" =~ ^[sS]$ ]]; then
-            ssh "${VPS_USER}@${VPS_HOST}" "git -C '${VPS_PROJECT_PATH}' stash" \
-                || log_fatal "Falha ao fazer stash na VPS."
+        if [[ "$DRY_RUN" == "true" ]]; then
+            log_info "[dry-run] Seria pedido para fazer stash dessas mudanças."
         else
-            log_fatal "Deploy cancelado. Resolva as mudanças na VPS manualmente."
+            confirm "Fazer stash na VPS e continuar?" \
+                || log_fatal "Deploy cancelado. Resolva as mudanças na VPS manualmente."
+            vps "git -C '${VPS_PROJECT_PATH}' stash push -m 'deploy $(date +%Y%m%d-%H%M%S)'" \
+                || log_fatal "Falha ao fazer stash na VPS."
         fi
     fi
 
-    # pull na vps
-    log_info "Executando git pull na VPS (branch: ${BRANCH})..."
-    ssh "${VPS_USER}@${VPS_HOST}" \
-        "git -C '${VPS_PROJECT_PATH}' fetch origin && git -C '${VPS_PROJECT_PATH}' checkout '${BRANCH}' && git -C '${VPS_PROJECT_PATH}' pull origin '${BRANCH}'" \
-        || log_fatal "git pull na VPS falhou."
+    if [[ "$DRY_RUN" == "true" ]]; then
+        log_info "[dry-run] A VPS seria atualizada para ${DEPLOY_SHA:0:7}."
+        return 0
+    fi
 
-    log_ok "Git na VPS: atualizado"
+    log_info "Atualizando código na VPS (branch: ${BRANCH})..."
+    if ! vps "bash -s -- '${VPS_PROJECT_PATH}' '${BRANCH}'" <<'REMOTE'
+set -e
+cd "$1"
+git fetch --quiet origin "$2"
+if git rev-parse --verify --quiet "refs/heads/$2" >/dev/null; then
+    git checkout --quiet "$2"
+else
+    git checkout --quiet -b "$2" "origin/$2"
+fi
+git merge --ff-only --quiet "origin/$2"
+REMOTE
+    then
+        log_fatal "Não foi possível atualizar a VPS (o histórico divergiu?). Veja ${VPS_PROJECT_PATH} na VPS."
+    fi
+
+    local vps_sha
+    vps_sha=$(vps "git -C '${VPS_PROJECT_PATH}' rev-parse HEAD")
+    if [[ "$vps_sha" != "$DEPLOY_SHA" ]]; then
+        log_warn "A VPS está em ${vps_sha:0:7}, mas o origin local aponta para ${DEPLOY_SHA:0:7}."
+        log_warn "Os remotes podem ser diferentes. Será publicado o que está na VPS."
+        DEPLOY_SHA="$vps_sha"
+    fi
+    state_set "DEPLOY_SHA" "$DEPLOY_SHA"
+    log_ok "Git na VPS: atualizado (${DEPLOY_SHA:0:7})"
 }

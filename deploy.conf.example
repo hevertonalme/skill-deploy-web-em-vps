@@ -1,0 +1,22 @@
+# Exemplo de configuração — copie para deploy.conf (ou <projeto>.conf) e ajuste.
+# Uso: ./deploy.sh --config deploy.conf --yes
+# Argumentos da linha de comando têm prioridade sobre este arquivo.
+# NÃO coloque senhas ou tokens aqui: segredos do app ficam no .env, dentro da VPS.
+
+PROJECT_NAME="meu-site"                  # nome do container/imagem (minúsculas, números, . _ -)
+DOMAIN="meusite.com.br"                  # domínio raiz, sem www
+BRANCH="main"
+LOCAL_PROJECT_PATH="$HOME/projetos/meu-site"
+VPS_USER="deploy"
+VPS_HOST="203.0.113.10"                  # IP ou hostname da VPS
+SSL_EMAIL="voce@exemplo.com"             # avisos de vencimento do Let's Encrypt
+
+# Opcionais
+# INCLUDE_WWW="auto"                     # auto | true | false
+# CONTAINER_INTERNAL_PORT="3000"         # padrão: EXPOSE do Dockerfile, senão 80
+# VPS_PROJECT_PATH="/home/deploy/projetos/meu-site"
+# PORT_RANGE_START=8100
+# PORT_RANGE_END=8999
+# HEALTH_TIMEOUT=40                      # segundos esperando o app responder
+# CLIENT_MAX_BODY_SIZE="20m"             # tamanho máximo de upload no nginx
+# DOCKER_NETWORK="deploy-net"
